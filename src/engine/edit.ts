@@ -183,6 +183,75 @@ function freeWithLeader(src: Raster, info: LineInfo, ink: Box, x: number, dir: 1
   return stop - x;
 }
 
+
+let barcodeBoxes: Box[] = []; // barcodes found inside the lines of the current edit: never erased or drawn over
+
+/**
+ * Barcodes inside a box: many straight bars of the same height side by side, with clean gaps between them
+ * (letters have stems of different heights and ink between the stems). Returns the barcode boxes.
+ */
+export function barcodeSpans(src: Raster, b0: Box): Box[] {
+  const b = clampBox(b0, src);
+  const H = b.y1 - b.y0, W = b.x1 - b.x0;
+  if (H < 10 || W < 20) return [];
+  const lum = (x: number, y: number) => { const i = (y * src.w + x) * 4; return 0.299 * src.data[i] + 0.587 * src.data[i + 1] + 0.114 * src.data[i + 2]; };
+  // light surface level: a high percentile of the box (bars are dark, the surface is the rest)
+  const sample: number[] = [];
+  for (let y = b.y0; y < b.y1; y += 2) for (let x = b.x0; x < b.x1; x += 2) sample.push(lum(x, y));
+  sample.sort((a, c) => a - c);
+  const light = sample[Math.floor(sample.length * 0.9)];
+  const dark = (x: number, y: number) => lum(x, y) < light - 90;
+  // per column: 'e' empty, a solid single run [top, bottom], or 'o' other ink
+  type Col = 'e' | 'o' | [number, number];
+  const minRun = Math.max(12, H * 0.45);
+  const cols: Col[] = [];
+  for (let x = b.x0; x < b.x1; x++) {
+    let top = -1, bot = -1, runs = 0, prev = false, n = 0;
+    for (let y = b.y0; y < b.y1; y++) { const d = dark(x, y); if (d) { n++; if (!prev) { runs++; if (top < 0) top = y; } bot = y; } prev = d; }
+    cols.push(n === 0 ? 'e' : runs === 1 && bot - top + 1 >= minRun ? [top, bot] : 'o');
+  }
+  const out: Box[] = [];
+  let i = 0;
+  while (i < cols.length) {
+    const c = cols[i];
+    if (!Array.isArray(c)) { i++; continue; }
+    const [t0, b1] = c;
+    let bars = 0, j = i, last = i, gap = 0, inBar = false;
+    for (; j < cols.length; j++) {
+      const d = cols[j];
+      if (Array.isArray(d) && Math.abs(d[0] - t0) <= 3 && Math.abs(d[1] - b1) <= 3) { if (!inBar) bars++; inBar = true; last = j; gap = 0; }
+      else if (d === 'e') { inBar = false; if (++gap > (bars >= 10 ? (b1 - t0) : Math.max(10, (b1 - t0) * 0.3))) break; } // (a found barcode may have a wider gap inside it)
+      else break;
+    }
+    if (bars >= 10) out.push({ x0: b.x0 + i, x1: b.x0 + last + 1, y0: t0, y1: b1 + 1 });
+    i = Math.max(i + 1, last + 1);
+  }
+  return out;
+}
+
+/** The part of a line box left after taking the barcodes out (the side with most ink), or null when hardly anything is left. */
+function withoutBarcodes(src: Raster, b: Box, bars: Box[]): Box | null {
+  const m = Math.max(4, Math.round((b.y1 - b.y0) * 0.1));
+  let segs: [number, number][] = [[b.x0, b.x1]];
+  for (const k of bars) segs = segs.flatMap(([a, c]) => [[a, Math.min(c, k.x0 - m)], [Math.max(a, k.x1 + m), c]] as [number, number][]).filter(([a, c]) => c - a >= 6);
+  if (!segs.length) return null;
+  const inkIn = ([a, c]: [number, number]) => { let n = 0; for (let y = b.y0; y < b.y1; y += 2) for (let x = a; x < c; x += 2) { const i = (y * src.w + x) * 4; if (src.data[i] + src.data[i + 1] + src.data[i + 2] < 400) n++; } return n; };
+  const best = segs.map((sg) => ({ sg, n: inkIn(sg) })).sort((p, q) => q.n - p.n)[0];
+  if (best.n < 4) return null;
+  // and only as tall as the text in it (the bars made the OCR line far taller than the letters)
+  const [a0, c0] = best.sg;
+  let y0 = b.y1, y1 = b.y0;
+  for (let y = b.y0; y < b.y1; y++) for (let x = a0; x < c0; x++) { const i = (y * src.w + x) * 4; if (src.data[i] + src.data[i + 1] + src.data[i + 2] < 400) { if (y < y0) y0 = y; if (y > y1) y1 = y; break; } }
+  return y1 >= y0 ? { x0: a0, x1: c0, y0: Math.max(b.y0, y0 - 3), y1: Math.min(b.y1, y1 + 4) } : null;
+}
+
+function restoreBarcodes(out: Raster, src: Raster) {
+  for (const k of barcodeBoxes) {
+    const q = clampBox(padBox(k, 2), src);
+    for (let y = q.y0; y < q.y1; y++) { const a = (y * src.w + q.x0) * 4, z = (y * src.w + q.x1) * 4; out.data.set(src.data.subarray(a, z), a); }
+  }
+}
+
 function wrap(font: any, text: string, size: number, tracking: number, maxW: number, hs = 1): string[] {
   const out: string[] = [];
   for (const para of text.split('\n')) {
@@ -721,13 +790,20 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
   let meta: { infos: LineInfo[]; m: MatchResult; align: 'left' | 'center' | 'right' } | null = null;
   let movedRec: { info: LineInfo; dx: number }[] = []; // kept words that were shifted by the current attempt
   const runEdit = async (i: number, e: TextEdit): Promise<void> => {
-    keepInk = []; partsFit = undefined; pendingLeader = null;
+    keepInk = []; partsFit = undefined; pendingLeader = null; barcodeBoxes = [];
     let ocrLines: (OcrLine | undefined)[] = e.boxes?.length ? e.boxes.map(() => undefined) : e.lines.map((id) => ocr.find((o) => o.id === id));
     if (!e.boxes?.length) ocrLines = ocrLines.map((l, k) => resolveLine(ocr, l, e.old[k] ?? ''));
     // OCR can read only part of big, thin lettering (e.g. "KVALSTERS" of "KVALSTERSKYDD"):
     // reach the box out over the rest of the word's ink, so nothing of the old text stays
     if (!e.boxes?.length) ocrLines = ocrLines.map((l, k) => (l ? extendToInk(src, l, e.old[k] ?? '') : l));
-    const boxes = e.boxes?.length ? e.boxes : ocrLines.map((l) => { if (!l) throw new Error('Okänd rad.'); return l.box; });
+    const boxes0 = e.boxes?.length ? e.boxes : ocrLines.map((l) => { if (!l) throw new Error('Okänd rad.'); return l.box; });
+    // a barcode read together with the text beside it (OCR makes one "line" of both): the barcode is never part of the text
+    const boxesB = boxes0.map((b) => { const bc = barcodeSpans(src, b); if (!bc.length) return b; barcodeBoxes.push(...bc); return withoutBarcodes(src, b, bc); });
+    if (boxesB.some((b) => !b)) {
+      reports.push({ index: i, font: '-', sizePx: 0, shrunk: 1, lines: boxes0.length, mode: 'skipped', warnings: ['Ändringen gjordes inte: det som skulle ändras är en streckkod. Streckkoder ändras inte.'], box: boxes0[0] });
+      return;
+    }
+    const boxes = boxesB as Box[];
     const infos = boxes.map((b) => analyzeLine(src, b));
     if (!infos.length) return; // nothing on the page to work on
     // a box far taller than wide around several letters: the text is turned (vertical or slanted) and would be set as huge horizontal letters
@@ -1220,7 +1296,7 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
   const peers: Peer[] = []; // well-fitted edits so far: a disturbed fit can borrow their typeface and size
   const checkedRun = async (i: number, e0: TextEdit): Promise<void> => {
     const lineBoxes = (e0.boxes?.length ? e0.boxes : e0.lines.map((id) => ocr.find((o) => o.id === id)?.box)).filter(Boolean) as Box[];
-    if (!lineBoxes.length || !e0.new.trim()) { await runEdit(i, e0); return; }
+    if (!lineBoxes.length || !e0.new.trim()) { await runEdit(i, e0); restoreBarcodes(out, src); return; }
     const ub = unionBox(lineBoxes), uw = ub.x1 - ub.x0, uh = ub.y1 - ub.y0;
     const padX = Math.max(80, uw * 1.5, out.w * 0.45); // (a text may grow far sideways: the undo area must cover where it can end up)
     const reg = clampBox({ x0: ub.x0 - padX, x1: ub.x1 + padX, y0: ub.y0 - Math.max(30, uh * 1.5), y1: ub.y1 + Math.max(30, uh * 1.5) }, out);
@@ -1231,6 +1307,7 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
     const attempt = async (e: TextEdit): Promise<Attempt | null> => {
       pasteRaster(out, base0, reg.x0, reg.y0); items.length = markItems; reports.length = markReports; meta = null; movedRec = [];
       await runEdit(i, e);
+      restoreBarcodes(out, src); // (a barcode next to the text stays exactly as it was)
       const mt = meta as { infos: LineInfo[]; m: MatchResult; align: 'left' | 'center' | 'right' } | null;
       if (!mt) return null;
       const fresh = items.slice(markItems);
