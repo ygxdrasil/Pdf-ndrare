@@ -4,7 +4,8 @@
 
 import { PDFDocument, PDFName, PDFRawStream, PDFDict, PDFArray, PDFRef, decodePDFRawStream, rgb, degrees, setCharacterSpacing, setCharacterSqueeze, setTextRenderingMode, TextRenderingMode, setLineWidth, setLineJoin, LineJoinStyle, setStrokingRgbColor, pushGraphicsState, popGraphicsState } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
-import type { Raster } from './raster';
+import type { Raster, Box } from './raster';
+import { codeBoxes } from './codes';
 import { FontLib, FEATURES } from './fonts';
 
 /** BaseFont names of the page last opened with readPage (e.g. 'Helvetica-Bold'): the engine uses them as a hint for which typeface the page really uses. */
@@ -207,6 +208,27 @@ export function toPage(img: PageImage, x: number, y: number): [number, number] {
 }
 
 /** Areas where two same-size pictures differ, as boxes (merged, padded). */
+/** Patches cut around barcodes/QR codes that did not change: they stay the original (sharp) drawing, not a picture of it. */
+function keepCodesOut(boxes: Box[], a: Raster, b: Raster): Box[] {
+  const codes = codeBoxes(a, { x0: 0, y0: 0, x1: a.w, y1: a.h }).filter((c) => {
+    for (let y = c.y0; y < c.y1; y++) for (let x = c.x0; x < c.x1; x++) { const i = (y * a.w + x) * 4; if (Math.abs(a.data[i] - b.data[i]) > 4 || Math.abs(a.data[i + 1] - b.data[i + 1]) > 4 || Math.abs(a.data[i + 2] - b.data[i + 2]) > 4) return false; }
+    return true;
+  });
+  let out = boxes;
+  for (const c0 of codes) {
+    const c = { x0: c0.x0 - 1, y0: c0.y0 - 1, x1: c0.x1 + 1, y1: c0.y1 + 1 };
+    out = out.flatMap((p) => {
+      if (!(c.x0 < p.x1 && p.x0 < c.x1 && c.y0 < p.y1 && p.y0 < c.y1)) return [p];
+      const y0 = Math.max(p.y0, c.y0), y1 = Math.min(p.y1, c.y1);
+      return [
+        { x0: p.x0, y0: p.y0, x1: p.x1, y1: c.y0 }, { x0: p.x0, y0: c.y1, x1: p.x1, y1: p.y1 },
+        { x0: p.x0, y0, x1: c.x0, y1 }, { x0: c.x1, y0, x1: p.x1, y1 },
+      ].filter((q) => q.x1 > q.x0 && q.y1 > q.y0);
+    });
+  }
+  return out;
+}
+
 export function changedBoxes(a: Raster, b: Raster, pad = 3): { x0: number; y0: number; x1: number; y1: number }[] {
   const C = 8, gw = Math.ceil(a.w / C), gh = Math.ceil(a.h / C);
   const g = new Uint8Array(gw * gh);
@@ -269,7 +291,7 @@ export async function writePdf(original: Uint8Array, img: PageImage, edited: Ras
   } else if (orig && orig.w === edited.w && orig.h === edited.h) {
     // patch only what changed, on top of the original page
     const sx = img.ctm[0] / img.w, sy = img.ctm[3] / img.h;
-    for (const b of changedBoxes(orig, edited)) {
+    for (const b of keepCodesOut(changedBoxes(orig, edited), orig, edited)) {
       const png = await doc.embedPng(await codec.encodePng(crop(edited, b)));
       page.drawImage(png, { x: img.ctm[4] + b.x0 * sx, y: img.ctm[5] + (img.h - b.y1) * sy, width: (b.x1 - b.x0) * sx, height: (b.y1 - b.y0) * sy });
     }

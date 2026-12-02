@@ -7,6 +7,7 @@
 import { pageFontHints } from './pdf';
 import { Box, Raster, RGB, cloneRaster, cropRaster, pasteRaster, median, unionBox, padBox, clampBox, px, dist, makeMask, dilate } from './raster';
 import { analyzeLine, LineInfo } from './analyze';
+import { codeBoxes } from './codes';
 import { eraseArea, eraseBox, eraseLine, surfaceModel } from './erase';
 import { matchFont, MatchResult } from './match';
 import { FontLib, FEATURES, drawText } from './fonts';
@@ -185,49 +186,6 @@ function freeWithLeader(src: Raster, info: LineInfo, ink: Box, x: number, dir: 1
 
 
 let barcodeBoxes: Box[] = []; // barcodes found inside the lines of the current edit: never erased or drawn over
-
-/**
- * Barcodes inside a box: many straight bars of the same height side by side, with clean gaps between them
- * (letters have stems of different heights and ink between the stems). Returns the barcode boxes.
- */
-export function barcodeSpans(src: Raster, b0: Box): Box[] {
-  const b = clampBox(b0, src);
-  const H = b.y1 - b.y0, W = b.x1 - b.x0;
-  if (H < 10 || W < 20) return [];
-  const lum = (x: number, y: number) => { const i = (y * src.w + x) * 4; return 0.299 * src.data[i] + 0.587 * src.data[i + 1] + 0.114 * src.data[i + 2]; };
-  // light surface level: a high percentile of the box (bars are dark, the surface is the rest)
-  const sample: number[] = [];
-  for (let y = b.y0; y < b.y1; y += 2) for (let x = b.x0; x < b.x1; x += 2) sample.push(lum(x, y));
-  sample.sort((a, c) => a - c);
-  const light = sample[Math.floor(sample.length * 0.9)];
-  const dark = (x: number, y: number) => lum(x, y) < light - 90;
-  // per column: 'e' empty, a solid single run [top, bottom], or 'o' other ink
-  type Col = 'e' | 'o' | [number, number];
-  const minRun = Math.max(12, H * 0.45);
-  const cols: Col[] = [];
-  for (let x = b.x0; x < b.x1; x++) {
-    let top = -1, bot = -1, runs = 0, prev = false, n = 0;
-    for (let y = b.y0; y < b.y1; y++) { const d = dark(x, y); if (d) { n++; if (!prev) { runs++; if (top < 0) top = y; } bot = y; } prev = d; }
-    cols.push(n === 0 ? 'e' : runs === 1 && bot - top + 1 >= minRun ? [top, bot] : 'o');
-  }
-  const out: Box[] = [];
-  let i = 0;
-  while (i < cols.length) {
-    const c = cols[i];
-    if (!Array.isArray(c)) { i++; continue; }
-    const [t0, b1] = c;
-    let bars = 0, j = i, last = i, gap = 0, inBar = false;
-    for (; j < cols.length; j++) {
-      const d = cols[j];
-      if (Array.isArray(d) && Math.abs(d[0] - t0) <= 3 && Math.abs(d[1] - b1) <= 3) { if (!inBar) bars++; inBar = true; last = j; gap = 0; }
-      else if (d === 'e') { inBar = false; if (++gap > (bars >= 10 ? (b1 - t0) : Math.max(10, (b1 - t0) * 0.3))) break; } // (a found barcode may have a wider gap inside it)
-      else break;
-    }
-    if (bars >= 10) out.push({ x0: b.x0 + i, x1: b.x0 + last + 1, y0: t0, y1: b1 + 1 });
-    i = Math.max(i + 1, last + 1);
-  }
-  return out;
-}
 
 /** The part of a line box left after taking the barcodes out (the side with most ink), or null when hardly anything is left. */
 function withoutBarcodes(src: Raster, b: Box, bars: Box[]): Box | null {
@@ -789,6 +747,8 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
   };
   let meta: { infos: LineInfo[]; m: MatchResult; align: 'left' | 'center' | 'right' } | null = null;
   let movedRec: { info: LineInfo; dx: number }[] = []; // kept words that were shifted by the current attempt
+  let pageCodes: Box[] | null = null;
+  const codesNear = (b: Box): Box[] => (pageCodes ??= codeBoxes(src, { x0: 0, y0: 0, x1: src.w, y1: src.h })).filter((k) => k.x0 < b.x1 && b.x0 < k.x1 && k.y0 < b.y1 && b.y0 < k.y1);
   const runEdit = async (i: number, e: TextEdit): Promise<void> => {
     keepInk = []; partsFit = undefined; pendingLeader = null; barcodeBoxes = [];
     let ocrLines: (OcrLine | undefined)[] = e.boxes?.length ? e.boxes.map(() => undefined) : e.lines.map((id) => ocr.find((o) => o.id === id));
@@ -798,7 +758,10 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
     if (!e.boxes?.length) ocrLines = ocrLines.map((l, k) => (l ? extendToInk(src, l, e.old[k] ?? '') : l));
     const boxes0 = e.boxes?.length ? e.boxes : ocrLines.map((l) => { if (!l) throw new Error('Okänd rad.'); return l.box; });
     // a barcode read together with the text beside it (OCR makes one "line" of both): the barcode is never part of the text
-    const boxesB = boxes0.map((b) => { const bc = barcodeSpans(src, b); if (!bc.length) return b; barcodeBoxes.push(...bc); return withoutBarcodes(src, b, bc); });
+    // (and codes just beside a line, inside the area the erase works in, are kept too). The codes are found on the
+    // whole page once: a code cut in half by a line box would not be recognised in the box alone.
+    for (const b of boxes0) barcodeBoxes.push(...codesNear(padBox(b, Math.max(8, Math.round((b.y1 - b.y0) * 0.6)))));
+    const boxesB = boxes0.map((b) => { const bc = codesNear(b); if (!bc.length) return b; return withoutBarcodes(src, b, bc); });
     if (boxesB.some((b) => !b)) {
       reports.push({ index: i, font: '-', sizePx: 0, shrunk: 1, lines: boxes0.length, mode: 'skipped', warnings: ['Ändringen gjordes inte: det som skulle ändras är en streckkod. Streckkoder ändras inte.'], box: boxes0[0] });
       return;
@@ -839,8 +802,8 @@ export async function applyEdits(src: Raster, ocr: OcrLine[], edits: Edit[], lib
         pageFamily ??= await (async () => {
           let best: { info: LineInfo; text: string } | null = null;
           // the longest clean OCR line of the page (best evidence), else the longest edited line
-          for (const l of ocr) { const t = l.text.trim(); const lt = t.replace(/[^\p{L}]/gu, '').length; if (t.length >= 18 && lt / t.length > 0.75 && (l.conf ?? 100) >= 70 && t.length > (best?.text.length ?? 0)) best = { info: analyzeLine(src, l.box), text: t }; }
-          if (!best) for (const x of edits) if (x.kind === 'text') x.lines.forEach((id, k) => { const l = ocr.find((o) => o.id === id); const t = (x.old[k] ?? l?.text ?? '').trim(); if (l && t.length > (best?.text.length ?? 15)) best = { info: analyzeLine(src, l.box), text: t }; });
+          for (const l of ocr) { const t = l.text.trim(); const lt = t.replace(/[^\p{L}]/gu, '').length; if (t.length >= 18 && lt / t.length > 0.75 && (l.conf ?? 100) >= 70 && t.length > (best?.text.length ?? 0) && !codeBoxes(src, l.box).length) best = { info: analyzeLine(src, l.box), text: t }; }
+          if (!best) for (const x of edits) if (x.kind === 'text') x.lines.forEach((id, k) => { const l = ocr.find((o) => o.id === id); const t = (x.old[k] ?? l?.text ?? '').trim(); if (l && t.length > (best?.text.length ?? 15) && !codeBoxes(src, l.box).length) best = { info: analyzeLine(src, l.box), text: t }; }); // (a barcode read as text says nothing about the page's typeface)
           return best ? (await matchFont(lib, [best], { style: e.style ?? 'any' })).family : '';
         })();
         if (pageFamily && pageFamily !== m.family) {

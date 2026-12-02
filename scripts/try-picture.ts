@@ -12,7 +12,9 @@ const lib = await makeLib();
 const nb = new Uint8Array(await readFile(newImg));
 const dec: any = await codec.decodeImage(nb, /\.png$/i.test(newImg) ? 'image/png' : 'image/jpeg');
 const pic = dec.rgba ? { w: dec.w, h: dec.h, data: dec.rgba } : dec;
-const [x0, y0, x1, y1] = boxS.split(',').map(Number);
+// box in picture pixels, or (BOXDPI=300) in pixels of a 300 dpi rendering of the page
+const k = process.env.BOXDPI ? raster.w / (image.pageW * +process.env.BOXDPI / 72) : 1;
+const [x0, y0, x1, y1] = boxS.split(',').map((v) => Number(v) * k);
 const t0 = Date.now();
 const res = await replacePicture(lib, raster, { x0, y0, x1, y1 }, pic, (fit as any) || 'cover');
 console.log('picture', res.box, 'soft', res.soft, Date.now() - t0, 'ms');
