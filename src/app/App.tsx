@@ -323,10 +323,39 @@ function Page({ raster, caption, mark, onMark }: { raster: Raster; caption?: str
     const el = ref.current?.querySelector('.cv');
     if (el) { el.innerHTML = ''; canvas.style.width = '100%'; canvas.style.height = 'auto'; canvas.style.display = 'block'; el.appendChild(canvas); }
   }, [canvas]);
-  const toImg = (e: React.PointerEvent) => {
+  const lastPt = useRef<{ x: number; y: number } | null>(null); // where the pointer is on screen (kept while marking)
+  const toImgAt = (cx: number, cy: number) => {
     const r = ref.current!.querySelector('.cv')!.getBoundingClientRect();
-    return { x: ((e.clientX - r.left) / r.width) * raster.w, y: ((e.clientY - r.top) / r.height) * raster.h };
+    const clamp = (v: number, hi: number) => Math.max(0, Math.min(hi, v));
+    return { x: clamp(((cx - r.left) / r.width) * raster.w, raster.w), y: clamp(((cy - r.top) / r.height) * raster.h, raster.h) };
   };
+  const toImg = (e: React.PointerEvent) => { lastPt.current = { x: e.clientX, y: e.clientY }; return toImgAt(e.clientX, e.clientY); };
+  // Marking something bigger than what is on screen: the page scrolls by itself when the pointer is held near
+  // (or past) an edge of the page area, and the box follows (it is also kept right when the wheel scrolls).
+  const dragging = !!drag;
+  useEffect(() => {
+    if (!dragging) return;
+    const box = ref.current?.closest('.pages') as HTMLElement | null;
+    if (!box) return;
+    let raf = 0;
+    const follow = () => { const pt = lastPt.current; if (!pt) return; const q = toImgAt(pt.x, pt.y); setDrag((d) => (d ? { ...d, x2: q.x, y2: q.y } : d)); };
+    const EDGE = 56, MAX = 34;
+    const speed = (depth: number) => Math.round(Math.min(MAX, 4 + (Math.min(depth, EDGE * 1.5) / EDGE) * MAX));
+    const tick = () => {
+      const pt = lastPt.current;
+      if (pt) {
+        const r = box.getBoundingClientRect();
+        let dx = 0, dy = 0;
+        if (pt.y > r.bottom - EDGE) dy = speed(pt.y - (r.bottom - EDGE)); else if (pt.y < r.top + EDGE) dy = -speed(r.top + EDGE - pt.y);
+        if (pt.x > r.right - EDGE) dx = speed(pt.x - (r.right - EDGE)); else if (pt.x < r.left + EDGE) dx = -speed(r.left + EDGE - pt.x);
+        if (dx || dy) { box.scrollLeft += dx; box.scrollTop += dy; follow(); }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    box.addEventListener('scroll', follow, { passive: true });
+    raf = requestAnimationFrame(tick);
+    return () => { cancelAnimationFrame(raf); box.removeEventListener('scroll', follow); };
+  }, [dragging, raster]);
   const box = drag ? { x0: Math.min(drag.x, drag.x2), y0: Math.min(drag.y, drag.y2), x1: Math.max(drag.x, drag.x2), y1: Math.max(drag.y, drag.y2) } : mark;
   const pct = (b: Box) => ({ left: `${(b.x0 / raster.w) * 100}%`, top: `${(b.y0 / raster.h) * 100}%`, width: `${((b.x1 - b.x0) / raster.w) * 100}%`, height: `${((b.y1 - b.y0) / raster.h) * 100}%` });
   return (
@@ -334,7 +363,7 @@ function Page({ raster, caption, mark, onMark }: { raster: Raster; caption?: str
       {caption && <figcaption>{caption}</figcaption>}
       <div className={`stage ${onMark ? 'markable' : ''}`}
         onPointerDown={onMark ? (e) => { (e.target as Element).setPointerCapture?.(e.pointerId); const p = toImg(e); setDrag({ x: p.x, y: p.y, x2: p.x, y2: p.y }); } : undefined}
-        onPointerMove={drag ? (e) => { const p = toImg(e); setDrag({ ...drag, x2: p.x, y2: p.y }); } : undefined}
+        onPointerMove={drag ? (e) => { const p = toImg(e); setDrag((d) => (d ? { ...d, x2: p.x, y2: p.y } : d)); } : undefined}
         onPointerUp={drag ? () => { const b = box!; setDrag(null); onMark?.(b.x1 - b.x0 > 6 && b.y1 - b.y0 > 6 ? b : null); } : undefined}>
         <div className="cv" />
         {box && <div className="mark" style={pct(box)} />}
