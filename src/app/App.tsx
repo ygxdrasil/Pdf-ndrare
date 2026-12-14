@@ -119,7 +119,7 @@ export default function App() {
         image.reason === 'text' ? 'Den här PDF:en har riktig text. Bara det du ändrar läggs ovanpå sidan, resten av PDF:en är orörd.' : '',
         image.mode === 'image' ? `Bilden sparas som ${image.format === 'png' ? 'PNG' : 'JPG'} igen när du laddar ner.` : '',
       ].filter(Boolean).join(' ');
-      setMsgs([{ role: 'assistant', text: `Klart! Skriv vad du vill ändra. Du kan också dra en ruta på sidan för att visa exakt var.${extra ? '\n\n' + extra : ''}` }]);
+      setMsgs([{ role: 'assistant', text: `Klart! Skriv vad du vill ändra. Du kan också dra en ruta på sidan för att visa exakt var. Vill du sätta in en bild: dra en ruta där den ska sitta och tryck Ctrl+V.${extra ? '\n\n' + extra : ''}` }]);
     } catch (e: any) {
       setError(e?.message || 'Kunde inte öppna PDF:en.');
       setFile(null);
@@ -166,11 +166,11 @@ export default function App() {
   }
 
   /** Swap the picture inside the marked box for a picture file (no AI). */
-  async function swapPicture(f: File) {
+  async function swapPicture(f: File, label?: string) {
     if (!lib || !v || !mark || busy) return;
     setError(null); setBusy('Byter bilden …');
     try {
-      const mime = /png/i.test(f.type) || /\.png$/i.test(f.name) ? 'image/png' : 'image/jpeg';
+      const mime = /^image\//.test(f.type) ? f.type : /\.png$/i.test(f.name) ? 'image/png' : 'image/jpeg';
       const dec: any = await codec.decodeImage(new Uint8Array(await f.arrayBuffer()), mime);
       if (dec.w * dec.h > 40e6) throw new Error('Bilden är för stor (över 40 megapixel). Spara en mindre version och försök igen.');
       const pic = dec.rgba ? { w: dec.w, h: dec.h, data: dec.rgba } : dec;
@@ -179,12 +179,46 @@ export default function App() {
       const nv: Version = { clean: r.raster, items: v.items, preview, label: 'Bytte bild', ocr: v.ocr };
       const list = [...versions.slice(0, cur + 1), nv];
       setVersions(list); setCur(list.length - 1); setView('after'); setMark(null);
-      setMsgs((m) => [...m, { role: 'user', text: `Byt bilden i rutan till ${f.name}` }, { role: 'assistant', text: 'Klart, bilden är bytt.', notes: r.soft ? ['Att titta på: Den nya bilden är liten och blev förstorad, så den kan se suddig ut. Använd gärna en bild med högre upplösning.'] : undefined }]);
+      setMsgs((m) => [...m, { role: 'user', text: `Byt bilden i rutan till ${label ?? f.name}` }, { role: 'assistant', text: 'Klart, bilden är bytt.', notes: r.soft ? ['Att titta på: Den nya bilden är liten och blev förstorad, så den kan se suddig ut. Använd gärna en bild med högre upplösning.'] : undefined }]);
     } catch (e: any) {
       console.error(e);
       setError(/[åäöÅÄÖ]/.test(String(e?.message ?? '')) ? String(e.message) : 'Bilden gick inte att byta. Kontrollera att filen är en PNG eller JPG och försök igen.');
     }
     setBusy(null);
+  }
+
+  /** A picture copied to the clipboard (Ctrl+V, or the button): it goes into the marked box. */
+  function pastePicture(f: File) {
+    if (!file || !v || busy) return;
+    if (!mark) {
+      setMsgs((m) => [...m, { role: 'assistant', text: 'Dra först en ruta på sidan där bilden ska sitta, och klistra sedan in bilden igen (Ctrl+V).' }]);
+      return;
+    }
+    void swapPicture(f, 'bild från urklipp');
+  }
+  const pasteRef = useRef(pastePicture);
+  pasteRef.current = pastePicture;
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const it = [...(e.clipboardData?.items ?? [])].find((x) => x.kind === 'file' && /^image\//.test(x.type));
+      const f = it?.getAsFile();
+      if (!f) return; // text on the clipboard: pasted as usual
+      e.preventDefault();
+      pasteRef.current(f);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+  async function pasteFromClipboard() {
+    try {
+      for (const it of await navigator.clipboard.read()) {
+        const t = it.types.find((x) => x.startsWith('image/'));
+        if (t) { pastePicture(new File([await it.getType(t)], 'urklipp.' + t.split('/')[1], { type: t })); return; }
+      }
+      setError('Det finns ingen bild i urklipp. Kopiera en bild först (högerklicka på bilden och välj Kopiera bild) och försök igen.');
+    } catch {
+      setError('Webbläsaren tillät inte att läsa urklipp. Klicka på sidan och tryck Ctrl+V i stället.');
+    }
   }
 
   async function download(i = cur) {
@@ -279,6 +313,7 @@ export default function App() {
             <div className="markinfo">
               Markerat område används.{' '}
               <button className="link" disabled={!!busy} onClick={() => picRef.current?.click()}>Byt bild i rutan …</button>{' '}
+              <button className="link" disabled={!!busy} onClick={() => void pasteFromClipboard()} title="Eller tryck Ctrl+V">Klistra in bild</button>{' '}
               <select aria-label="Hur den nya bilden placeras" value={fit} onChange={(e) => setFit(e.target.value as PictureFit)}>
                 <option value="cover">Fyll rutan</option>
                 <option value="contain">Passa in hela bilden</option>
